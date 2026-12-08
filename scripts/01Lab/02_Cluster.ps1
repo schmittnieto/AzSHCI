@@ -38,6 +38,11 @@
         - 2025/08/26: Update the scripts for version 2508
         - 2025/09/15: Arc initialization now runs on node without ArmAccessToken or AccountID
         - 2026/03/26: Added Arc-only mode, optional SPN authentication and BootstrapOobeService retry
+        - 2026/12/07: Zero day update handling: retries that continue the platform download after the
+                      3 hour bootstrap timeout or a restart, optional target solution version and
+                      optional local platform package
+        - 2026/12/08: Download progress on the status line, and a wait for the double restart of the
+                      zero day update before the next attempt
 #>
 
 #region Variables
@@ -89,6 +94,18 @@ $SleepModules  = [int]$env:AZSHCI_NODE_SLEEP_MODULES    # Sleep after module ins
 # connection error, the script waits $SleepBootstrap seconds and retries.
 $ArcRetryCount   = [int]$env:AZSHCI_ARC_RETRY_COUNT      # Maximum number of attempts
 $SleepBootstrap  = [int]$env:AZSHCI_ARC_SLEEP_BOOTSTRAP  # Seconds to wait between retries
+if ($ArcRetryCount -lt 1) { $ArcRetryCount = 1 }
+
+# Zero day solution update (optional)
+# Before it registers the node, Invoke-AzStackHciArcInitialization updates it to
+# a solution version, which means downloading a Platform.<version>.zip of several
+# GB. The bootstrap service allows 3 hours for that download.
+# - Target solution version: skips the interactive version prompt.
+# - Platform package: path on this host to an already downloaded
+#   Platform.<version>.zip. It is copied to the node and passed with
+#   -LocalPlatformPackagePath, so the node downloads nothing.
+$ArcTargetSolutionVersion = ([string]$env:AZSHCI_ARC_TARGET_SOLUTION_VERSION).Trim()
+$ArcPlatformPackage       = ([string]$env:AZSHCI_ARC_PLATFORM_PACKAGE).Trim()
 
 #endregion
 
@@ -156,6 +173,190 @@ function Start-SleepWithProgress {
 
     Write-Progress -Id 2 -Activity "Sleep Progress" -Completed
     Write-Message "$Activity : Completed." -Type "Success"
+}
+
+# Function to Wait until the Node Answers over PowerShell Direct
+function Wait-NodeSession {
+    param(
+        [string]$VMName,
+        [System.Management.Automation.PSCredential]$Credential,
+        [int]$TimeoutMinutes = 30,
+        # Seconds the node must have been up on the same boot. The zero day
+        # update restarts the node twice about a minute apart, and a node that
+        # is shutting down still answers over PowerShell Direct.
+        [int]$StableSeconds = 0,
+        # Boot time seen before the session was lost. The node only counts as
+        # ready once it reports a later boot, or after RestartGraceMinutes
+        # without one (the session can also drop without a restart).
+        [Nullable[datetime]]$PreviousBootTime = $null,
+        [int]$RestartGraceMinutes = 10
+    )
+
+    $start = Get-Date
+    $deadline = $start.AddMinutes($TimeoutMinutes)
+    $announced = $false
+    while ($true) {
+        $waitingFor = $null
+        try {
+            $probe = Invoke-Command -VMName $VMName -Credential $Credential -ErrorAction Stop -ScriptBlock {
+                $bootTime = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+                $services = @(Get-Service -Name 'BootstrapManagementService', 'BootstrapRestService' -ErrorAction SilentlyContinue)
+                [pscustomobject]@{
+                    BootTime        = $bootTime
+                    UptimeSeconds   = [int]((Get-Date) - $bootTime).TotalSeconds
+                    ServicesRunning = ($services.Count -eq 2 -and @($services | Where-Object { $_.Status -ne 'Running' }).Count -eq 0)
+                }
+            }
+
+            $restartSeen = $true
+            if ($null -ne $PreviousBootTime) {
+                $restartSeen = ($probe.BootTime -gt $PreviousBootTime) -or (((Get-Date) - $start).TotalMinutes -ge $RestartGraceMinutes)
+            }
+
+            if (-not $restartSeen) {
+                $waitingFor = "the restart to begin"
+            } elseif ($probe.UptimeSeconds -lt $StableSeconds) {
+                $waitingFor = "$StableSeconds seconds of uptime without another restart (now $($probe.UptimeSeconds))"
+            } elseif (-not $probe.ServicesRunning) {
+                $waitingFor = "the bootstrap services to start"
+            } else {
+                return $probe.BootTime
+            }
+        } catch {
+            $waitingFor = "an answer over PowerShell Direct"
+            $lastError = $_.Exception.Message
+        }
+
+        if ((Get-Date) -ge $deadline) {
+            throw "VM '$VMName' was not ready within $TimeoutMinutes minutes. Still waiting for $waitingFor. Last error: $lastError"
+        }
+        if (-not $announced) {
+            Write-Message "Waiting for VM '$VMName' to be ready (it may be restarting)..." -Type "Info"
+            $announced = $true
+        }
+        Write-Progress -Id 3 -Activity "Waiting for VM '$VMName'" -Status "Waiting for $waitingFor"
+        Start-Sleep -Seconds 15
+        Write-Progress -Id 3 -Activity "Waiting for VM '$VMName'" -Completed
+    }
+}
+
+# Function to Read Bootstrap Status and Platform Download Progress from the Node
+function Get-NodeBootstrapState {
+    param(
+        [string]$VMName,
+        [System.Management.Automation.PSCredential]$Credential
+    )
+
+    Invoke-Command -VMName $VMName -Credential $Credential -ErrorAction Stop -ScriptBlock {
+        $state = [pscustomobject]@{
+            BootstrapStatus = $null
+            UpdateStatus    = $null
+            UpdateInstalled = $false
+            DownloadPercent = $null
+            DownloadedMB    = $null
+            TotalMB         = $null
+        }
+
+        try { $state.BootstrapStatus = (Get-ArcBootstrapStatus -ErrorAction Stop).Response.Status } catch { $state.BootstrapStatus = $null }
+        try {
+            $updateResponse = (Get-ArcZeroDaySolutionUpdateStatus -ErrorAction Stop).Response
+            $state.UpdateStatus = $updateResponse.Status
+            $state.UpdateInstalled = (@($updateResponse.DetailedResponse | Where-Object { $_.Name -eq 'Install' -and $_.Status -eq 'Succeeded' }).Count -gt 0)
+        } catch {
+            $state.UpdateStatus = $null
+        }
+
+        # The bootstrap service downloads Platform.<version>.zip in ranges and
+        # tracks each range in a .downloadprogress file, which is what lets a
+        # new attempt continue instead of starting over.
+        $progressFile = Get-ChildItem -Path 'C:\bootstrap' -Filter '*.downloadprogress' -ErrorAction SilentlyContinue |
+            Sort-Object -Property LastWriteTime -Descending |
+            Select-Object -First 1
+        if ($progressFile) {
+            try {
+                # Assign first, then enumerate: in Windows PowerShell 5.1
+                # ConvertFrom-Json emits a JSON array as one object.
+                $ranges = Get-Content -Path $progressFile.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
+                $total = 0L
+                $done = 0L
+                foreach ($range in @($ranges)) {
+                    $total += [long]$range.EndPosition - [long]$range.StartPosition
+                    $done  += [long]$range.CurrentPosition - [long]$range.StartPosition
+                }
+                if ($total -gt 0) {
+                    $state.DownloadPercent = [math]::Round(($done / $total) * 100, 1)
+                    $state.DownloadedMB    = [math]::Round($done / 1MB)
+                    $state.TotalMB         = [math]::Round($total / 1MB)
+                }
+            } catch {
+                $state.DownloadPercent = $null
+            }
+        }
+
+        $state
+    }
+}
+
+# Function to Copy a Platform Package from the Host to the Node
+function Copy-PlatformPackageToNode {
+    param(
+        [string]$VMName,
+        [System.Management.Automation.PSCredential]$Credential,
+        [string]$HostPath
+    )
+
+    $hostFile = Get-Item -Path $HostPath -ErrorAction Stop
+    $nodePath = "C:\AzSHCI\$($hostFile.Name)"
+    $session  = New-PSSession -VMName $VMName -Credential $Credential -ErrorAction Stop
+
+    try {
+        $nodeLength = Invoke-Command -Session $session -ScriptBlock {
+            $folder = Split-Path -Path $using:nodePath -Parent
+            if (-not (Test-Path -Path $folder)) { New-Item -ItemType Directory -Path $folder -Force | Out-Null }
+            if (Test-Path -Path $using:nodePath) { (Get-Item -Path $using:nodePath).Length } else { -1 }
+        }
+
+        if ($nodeLength -eq $hostFile.Length) {
+            Write-Message "Platform package is already on the node at '$nodePath'." -Type "Info"
+        } else {
+            $sizeGB = [math]::Round($hostFile.Length / 1GB, 2)
+            Write-Message "Copying platform package ($sizeGB GB) to '$nodePath' on the node. This takes several minutes..." -Type "Info"
+            Copy-Item -Path $hostFile.FullName -Destination $nodePath -ToSession $session -Force -ErrorAction Stop
+            Write-Message "Platform package copied to the node." -Type "Success"
+        }
+    } finally {
+        Remove-PSSession -Session $session
+    }
+
+    return $nodePath
+}
+
+# Function to Decide Whether a Failed Arc Registration Attempt Is Worth Retrying
+function Get-ArcRetryReason {
+    param(
+        [System.Management.Automation.ErrorRecord]$ErrorRecord
+    )
+
+    $message = [string]$ErrorRecord.Exception.Message
+
+    if ($message -like '*BootstrapOobeService*') {
+        return "BootstrapOobeService is not ready yet."
+    }
+    if ($message -match "TimeoutException|didn't complete in|timed out") {
+        return "The zero day update ran into the bootstrap service timeout. The next attempt continues the platform download."
+    }
+    if ($ErrorRecord.Exception -is [System.Management.Automation.Remoting.PSRemotingTransportException] -or
+        $message -match 'reboot|restart|session.*(closed|broken)|pipeline has been stopped') {
+        return "The session to the node was lost, usually because the zero day update restarted it."
+    }
+    if ($message -match 'AADSTS|token.*expired|expired.*token|Unauthorized|401') {
+        return "The ARM access token expired during the update. The next attempt requests a new one."
+    }
+    if ($message -match 'module could not be loaded|could not be loaded') {
+        return "A module did not load on the node, which happens while it is shutting down or still starting."
+    }
+
+    return $null
 }
 
 #endregion
@@ -294,11 +495,22 @@ if ($SPNAppId -ne "" -and $SPNSecret -ne "") {
     Write-Message "No SPN configured. The node will use an interactive device code login." -Type "Warning"
 }
 
+if ($ArcPlatformPackage -ne "") {
+    if (-not (Test-Path -Path $ArcPlatformPackage -PathType Leaf)) {
+        Write-Message "AZSHCI_ARC_PLATFORM_PACKAGE points to '$ArcPlatformPackage', which does not exist on this host." -Type "Error"
+        exit 1
+    }
+    Write-Message "Local platform package '$ArcPlatformPackage' will be used for the zero day update, so the node does not download it." -Type "Info"
+}
+
 try {
     Start-SleepWithProgress -Seconds $SleepModules -Activity "Waiting for PowerShell Modules" -Status "Preparing to register"
 
-    Invoke-Command -VMName $nodeName -Credential $DefaultCredentials -ScriptBlock {
-        param($Cloud, $Location, $SubscriptionID, $resourceGroupName, $TenantID, $SPNAppId, $SPNSecret, $ArcRetryCount, $SleepBootstrap)
+    # Runs on the node. One call is one registration attempt. Retries are driven
+    # from the host so each attempt gets a fresh PowerShell Direct session and a
+    # fresh ARM access token.
+    $registrationBlock = {
+        param($Cloud, $Location, $SubscriptionID, $resourceGroupName, $TenantID, $SPNAppId, $SPNSecret, $TargetSolutionVersion, $NodePackagePath)
 
         $ErrorActionPreference = 'Stop'
         $WarningPreference     = 'SilentlyContinue'
@@ -353,30 +565,152 @@ try {
             $arcParams["ArmAccessToken"] = $armToken
         }
 
-        # Register with retry on BootstrapOobeService transient error
-        $attempt = 0
-        $registered = $false
+        # Solution version for the zero day update. Without one the cmdlet lists
+        # the available updates and prompts. The choice is stored on the node so
+        # a retry after a download timeout or a reboot does not prompt again.
+        $versionFile = Join-Path -Path $env:ProgramData -ChildPath 'AzSHCI\ArcTargetSolutionVersion.txt'
 
-        while (-not $registered -and $attempt -lt $ArcRetryCount) {
-            $attempt++
-            try {
-                Invoke-AzStackHciArcInitialization @arcParams | Out-Null
-                $registered = $true
-                Write-Host "VM '$env:COMPUTERNAME' registered with Azure Arc successfully." -ForegroundColor Green
-            } catch {
-                if ($_.Exception.Message -like "*BootstrapOobeService*" -and $attempt -lt $ArcRetryCount) {
-                    Write-Host "BootstrapOobeService not ready (attempt $attempt of $ArcRetryCount). Waiting $SleepBootstrap seconds before retry..." -ForegroundColor Yellow
-                    Start-Sleep -Seconds $SleepBootstrap
-                } else {
-                    throw
+        # Once the install step of the update has succeeded, the cmdlet still
+        # lists the installed version as available. Selecting it again is
+        # harmless: the service answers NotApplicable within about two minutes
+        # and the cmdlet goes on to register. So the target version is still
+        # passed to avoid the prompt. Only the local package is no longer needed.
+        $updateInstalled = $false
+        try {
+            $updateSteps = @((Get-ArcZeroDaySolutionUpdateStatus -ErrorAction Stop).Response.DetailedResponse)
+            $updateInstalled = (@($updateSteps | Where-Object { $_.Name -eq 'Install' -and $_.Status -eq 'Succeeded' }).Count -gt 0)
+        } catch {
+            $updateInstalled = $false
+        }
+        if ($updateInstalled) {
+            Write-Host "The zero day update is already installed on this node. The update step will report NotApplicable." -ForegroundColor Cyan
+            $NodePackagePath = ""
+        }
+        if ($TargetSolutionVersion -eq "" -and (Test-Path -Path $versionFile)) {
+            $TargetSolutionVersion = [string](Get-Content -Path $versionFile -TotalCount 1)
+            $TargetSolutionVersion = $TargetSolutionVersion.Trim()
+            if ($TargetSolutionVersion -ne "") {
+                Write-Host "Reusing solution version $TargetSolutionVersion selected in an earlier attempt." -ForegroundColor Cyan
+            }
+        }
+        if ($TargetSolutionVersion -ne "") { $arcParams["TargetSolutionVersion"] = $TargetSolutionVersion }
+        if ($NodePackagePath -ne "")       { $arcParams["LocalPlatformPackagePath"] = $NodePackagePath }
+
+        # The cmdlet reports through Write-Host. Its output is passed through
+        # unchanged and watched for the version picked at the prompt.
+        Invoke-AzStackHciArcInitialization @arcParams 6>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.InformationRecord]) {
+                $hostMessage = $_.MessageData
+                $text = [string]$hostMessage
+                if ($text -match 'Selected version:\s*(\S+)') {
+                    $versionFolder = Split-Path -Path $versionFile -Parent
+                    if (-not (Test-Path -Path $versionFolder)) { New-Item -ItemType Directory -Path $versionFolder -Force | Out-Null }
+                    Set-Content -Path $versionFile -Value $Matches[1] -Encoding ASCII
                 }
+                # The cmdlet only prints "Download : InProgress". Add how far the
+                # platform package is, read from the service's progress file.
+                if ($text -match 'Download\s*:\s*InProgress') {
+                    try {
+                        $progressFile = Get-ChildItem -Path 'C:\bootstrap' -Filter '*.downloadprogress' -ErrorAction Stop |
+                            Sort-Object -Property LastWriteTime -Descending |
+                            Select-Object -First 1
+                        if ($null -ne $progressFile) {
+                            $ranges = Get-Content -Path $progressFile.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
+                            $totalBytes = 0
+                            $doneBytes = 0
+                            foreach ($range in @($ranges)) {
+                                $totalBytes += ($range.EndPosition - $range.StartPosition + 1)
+                                $doneBytes += ($range.CurrentPosition - $range.StartPosition)
+                            }
+                            if ($totalBytes -gt 0) {
+                                $text = "{0} ({1:N1} %, {2:N0} of {3:N0} MB)" -f $text, (100 * $doneBytes / $totalBytes), ($doneBytes / 1MB), ($totalBytes / 1MB)
+                            }
+                        }
+                    } catch {
+                        # The service rewrites the file while it downloads. A failed
+                        # read only means this status line goes out without numbers.
+                        Write-Verbose "Download progress not readable: $($_.Exception.Message)"
+                    }
+                }
+                $writeParams = @{ Object = $text }
+                if ($hostMessage -is [System.Management.Automation.HostInformationMessage]) {
+                    if ($null -ne $hostMessage.ForegroundColor) { $writeParams["ForegroundColor"] = $hostMessage.ForegroundColor }
+                    if ($hostMessage.NoNewLine) { $writeParams["NoNewline"] = $true }
+                }
+                Write-Host @writeParams
             }
         }
 
-    } -ArgumentList $Cloud, $Location, $SubscriptionID, $resourceGroupName, $TenantID, $SPNAppId, $SPNSecret, $ArcRetryCount, $SleepBootstrap -ErrorAction Stop | Out-Null
+        Write-Host "VM '$env:COMPUTERNAME' registered with Azure Arc successfully." -ForegroundColor Green
+    }
+
+    $attempt = 0
+    $registered = $false
+    $nodeBootTime = $null
+    $sessionLost = $false
+
+    while (-not $registered -and $attempt -lt $ArcRetryCount) {
+        $attempt++
+        Write-Message "Arc registration attempt $attempt of $ArcRetryCount." -Type "Info"
+
+        if ($sessionLost) {
+            # The node is restarting or about to. Wait for the restart and for
+            # the second one that the update triggers right after it.
+            $nodeBootTime = Wait-NodeSession -VMName $nodeName -Credential $DefaultCredentials -StableSeconds 240 -PreviousBootTime $nodeBootTime
+            $sessionLost = $false
+        } else {
+            $nodeBootTime = Wait-NodeSession -VMName $nodeName -Credential $DefaultCredentials
+        }
+
+        $state = Get-NodeBootstrapState -VMName $nodeName -Credential $DefaultCredentials
+        if ($state.BootstrapStatus -eq 'Succeeded') {
+            Write-Message "Bootstrap on '$nodeName' already reports Succeeded. Nothing left to register." -Type "Success"
+            $registered = $true
+            break
+        }
+        if ($null -ne $state.DownloadPercent -and $ArcPlatformPackage -eq "") {
+            Write-Message "Partial platform download found on the node: $($state.DownloadedMB) of $($state.TotalMB) MB ($($state.DownloadPercent) %). The download continues from there." -Type "Info"
+        }
+
+        $nodePackagePath = ""
+        if ($ArcPlatformPackage -ne "" -and -not $state.UpdateInstalled) {
+            $nodePackagePath = Copy-PlatformPackageToNode -VMName $nodeName -Credential $DefaultCredentials -HostPath $ArcPlatformPackage
+        }
+
+        try {
+            $registrationArguments = @($Cloud, $Location, $SubscriptionID, $resourceGroupName, $TenantID, $SPNAppId, $SPNSecret, $ArcTargetSolutionVersion, $nodePackagePath)
+            Invoke-Command -VMName $nodeName -Credential $DefaultCredentials -ScriptBlock $registrationBlock -ArgumentList $registrationArguments -ErrorAction Stop | Out-Null
+            $registered = $true
+        } catch {
+            $retryReason = Get-ArcRetryReason -ErrorRecord $_
+            if ($null -eq $retryReason -or $attempt -ge $ArcRetryCount) { throw }
+
+            Write-Message "Attempt $attempt failed: $($_.Exception.Message)" -Type "Warning"
+            Write-Message "Retrying because: $retryReason" -Type "Warning"
+            if ($retryReason -like 'The session to the node was lost*' -or $retryReason -like 'A module did not load*') {
+                $sessionLost = $true
+            }
+            if ($retryReason -like 'BootstrapOobeService*') {
+                Start-SleepWithProgress -Seconds $SleepBootstrap -Activity "Waiting for BootstrapOobeService" -Status "Retrying shortly"
+            }
+        }
+    }
+
+    if (-not $registered) {
+        throw "Arc registration did not complete in $ArcRetryCount attempts."
+    }
 
 } catch {
-    Write-Message "Failed to register VM '$nodeName' with Azure Arc. Error: $_" -Type "Error"
+    $registrationError = $_
+    try {
+        $state = Get-NodeBootstrapState -VMName $nodeName -Credential $DefaultCredentials
+        if ($null -ne $state.DownloadPercent) {
+            Write-Message "Platform download on the node stands at $($state.DownloadedMB) of $($state.TotalMB) MB ($($state.DownloadPercent) %). Run the script again in Arc only mode to continue it." -Type "Warning"
+        }
+    } catch {
+        Write-Message "Could not read the bootstrap state from '$nodeName'." -Type "Warning"
+    }
+    Write-Message "Failed to register VM '$nodeName' with Azure Arc. Error: $registrationError" -Type "Error"
     exit 1
 }
 
