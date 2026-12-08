@@ -6,6 +6,31 @@ necessary, and **where** the change lives.
 
 ---
 
+## 2026-12-08 - Validated deployment on release 2611
+
+The staged flow (Validate, then Deploy) completed a full deployment from an empty state on
+Azure Local 2611 (solution version 12.2611.1004.10), as recorded in
+`terraform/lastdeployment.json`.
+
+| Date | Release |
+|---|---|
+| 2026-12-08 | 2611 |
+
+### modules/azurelocal/validate.tf: validation timeout raised to 4 hours
+
+The `create` and `update` timeouts of `validatedeploymentsetting` went from `2h` to `4h`,
+because Stage 1 can take longer than 2 hours on a nested lab node.
+
+### Note: run `Connect-Spn.ps1` before the first apply
+
+An apply started from a personal Azure CLI login creates the Key Vault, the storage account,
+the cluster and the role assignments, then fails with `403 ForbiddenByRbac` on the Key Vault
+secrets. Owner is a control plane role and the vault uses RBAC authorization, so only the
+service principal holds the data plane roles. Running `.\Connect-Spn.ps1` and applying again
+continues from the existing state.
+
+---
+
 ## 2026-10-04 - Post-deployment reads no longer need `deployment_completed`
 
 ### modules/azurelocal/main.tf + outputs.tf + locals.tf: reads gated by `is_exported`
