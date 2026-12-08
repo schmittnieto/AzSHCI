@@ -30,8 +30,8 @@ resource "azapi_resource" "validatedeploymentsetting" {
   ]
 
   timeouts {
-    create = "2h"
-    update = "2h"
+    create = "4h"
+    update = "4h"
     delete = "1h"
   }
 
