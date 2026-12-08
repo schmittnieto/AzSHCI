@@ -19,6 +19,12 @@ Packages/
 # Local project context and memory (never synced)
 Context/
 
+# Claude Code local settings (never synced)
+.claude/
+
+# VS Code workspace files (personal debug and editor settings)
+.vscode/
+
 # MOC / Arc Resource Bridge article scripts (unpublished draft)
 scripts/05_MOCARB/
 
